@@ -2838,7 +2838,290 @@ window.DuNoProHooks.onDataLoaded.push(function() {
     });
 });
 
+// === [UNIT CUSTOM SCRIPT: kien_xuong] ===
+// Tùy biến riêng Điện Lực Kiến Xương:
+// Tự động đối chiếu phiên đăng nhập với users.json mới nhất trên GitHub
+// và ép đăng xuất từ xa ngay khi tài khoản cũ bị xóa hoặc đổi mật khẩu.
+(function() {
+    'use strict';
 
+    const SESSION_CHECK_INTERVAL_MS = 2 * 60 * 1000; // Kiểm tra định kỳ mỗi 2 phút khi đang mở tab
+    const SESSION_CHECK_THROTTLE_MS = 15 * 1000;     // Tránh gọi mạng dồn dập trong cùng 15 giây
+
+    let _lastSessionVerifiedAt = 0;
+    let _inFlightVerifyPromise = null;
+
+    function docPhienDangLuu() {
+        const storages = [
+            { kind: 'session', ref: sessionStorage },
+            { kind: 'local', ref: localStorage }
+        ];
+        for (const item of storages) {
+            try {
+                const raw = item.ref.getItem(LOGIN_STORAGE_KEY);
+                if (!raw) continue;
+                const parsed = JSON.parse(raw);
+                if (parsed && typeof parsed === 'object') {
+                    return { kind: item.kind, ref: item.ref, data: parsed };
+                }
+            } catch (err) {
+                try { item.ref.removeItem(LOGIN_STORAGE_KEY); } catch (_) {}
+            }
+        }
+        return null;
+    }
+
+    function xoaThongBaoDangNhap() {
+        const box = document.getElementById('login-thong-bao');
+        if (!box) return;
+        box.textContent = '';
+        box.className = 'hidden rounded-lg px-3 py-2 text-sm font-bold';
+    }
+
+    function donSachDuLieuKhiDangXuat() {
+        try {
+            globalRecords = [];
+            if (dataTableDuNo) {
+                dataTableDuNo.destroy();
+                dataTableDuNo = null;
+                if (typeof $ === 'function') $('#bang-duno').empty();
+            }
+            if (dataTableInTB) {
+                dataTableInTB.destroy();
+                dataTableInTB = null;
+                if (typeof $ === 'function') $('#bang-in-tb').empty();
+            }
+            if (dataTableTongHop) {
+                dataTableTongHop.clear().draw();
+            }
+            if (typeof $ === 'function') {
+                $('#tong-hoa-don').text('0');
+                $('#tong-tien-no').text('0');
+            }
+            const userBox = document.getElementById('user-profile-box');
+            if (userBox) userBox.innerHTML = '';
+        } catch (err) {
+            console.warn('Dọn dữ liệu khi ép đăng xuất:', err);
+        }
+    }
+
+    function buocDangXuatPhienKhongHopLe(lyDo) {
+        try { sessionStorage.removeItem(LOGIN_STORAGE_KEY); } catch (_) {}
+        try { localStorage.removeItem(LOGIN_STORAGE_KEY); } catch (_) {}
+        currentUser = null;
+        _lastSessionVerifiedAt = 0;
+        donSachDuLieuKhiDangXuat();
+
+        const manHinh = document.getElementById('man-hinh-dang-nhap');
+        if (manHinh) manHinh.classList.remove('hidden');
+
+        const passInput = document.getElementById('login-password');
+        if (passInput) passInput.value = '';
+
+        if (lyDo) {
+            hienThongBaoDangNhap(lyDo, 'loi');
+        }
+    }
+
+    async function xacThucPhienVoiUsersJson(phien) {
+        if (!phien || !phien.username || !phien.pass_hash) {
+            return {
+                valid: false,
+                reason: 'Tài khoản đăng nhập đã được cập nhật. Vui lòng đăng nhập lại bằng tài khoản mới.'
+            };
+        }
+
+        if (_inFlightVerifyPromise) {
+            return _inFlightVerifyPromise;
+        }
+
+        _inFlightVerifyPromise = (async () => {
+            try {
+                const users = await taiDanhSachUserDangNhap();
+                const targetUser = String(phien.username || '').trim().toLowerCase();
+                const targetHash = String(phien.pass_hash || '').trim();
+                const matched = users.find(u =>
+                    String(u.username || '').trim().toLowerCase() === targetUser &&
+                    String(u.pass_hash || '').trim() === targetHash
+                );
+                if (!matched) {
+                    return {
+                        valid: false,
+                        reason: 'Tài khoản đã bị xóa hoặc mật khẩu vừa thay đổi. Vui lòng đăng nhập lại.'
+                    };
+                }
+                _lastSessionVerifiedAt = Date.now();
+                return { valid: true, user: matched };
+            } catch (err) {
+                console.warn('Tạm thời chưa kiểm tra được users.json từ GitHub:', err);
+                return { valid: true, offlineFallback: true };
+            } finally {
+                _inFlightVerifyPromise = null;
+            }
+        })();
+
+        return _inFlightVerifyPromise;
+    }
+
+    async function kiemTraPhienHienTai(forceCheck) {
+        if (!currentUser) return false;
+        if (!currentUser.username || !currentUser.pass_hash) {
+            buocDangXuatPhienKhongHopLe('Tài khoản đăng nhập đã được cập nhật. Vui lòng đăng nhập lại bằng tài khoản mới.');
+            return false;
+        }
+        const now = Date.now();
+        if (!forceCheck && _lastSessionVerifiedAt > 0 && (now - _lastSessionVerifiedAt) < SESSION_CHECK_THROTTLE_MS) {
+            return true;
+        }
+
+        const ketQua = await xacThucPhienVoiUsersJson(currentUser);
+        if (!ketQua.valid) {
+            buocDangXuatPhienKhongHopLe(ketQua.reason);
+            return false;
+        }
+
+        if (ketQua.user) {
+            const tenMoi = ketQua.user.ho_ten || ketQua.user.username;
+            if (currentUser.ho_ten !== tenMoi) {
+                currentUser.ho_ten = tenMoi;
+                const saved = docPhienDangLuu();
+                if (saved) {
+                    try { saved.ref.setItem(LOGIN_STORAGE_KEY, JSON.stringify(currentUser)); } catch (_) {}
+                }
+            }
+        }
+        return true;
+    }
+
+    // Ghi đè luồng đăng nhập để lưu kèm pass_hash phục vụ đối chiếu tự động
+    window.dangNhapWeb = async function(event) {
+        event.preventDefault();
+        const btn = document.getElementById('btn-dang-nhap');
+        const username = document.getElementById('login-username').value.trim();
+        const password = document.getElementById('login-password').value;
+        const remember = document.getElementById('login-remember').checked;
+
+        if (!username || !password) {
+            hienThongBaoDangNhap('Sếp vui lòng nhập đủ tên đăng nhập và mật khẩu.');
+            return;
+        }
+
+        try {
+            btn.disabled = true;
+            btn.textContent = 'Đang kiểm tra...';
+            const users = await taiDanhSachUserDangNhap();
+            const passHash = await sha256Text(password);
+            const user = users.find(u =>
+                String(u.username || '').trim().toLowerCase() === username.toLowerCase() &&
+                String(u.pass_hash || '').trim() === passHash
+            );
+
+            if (!user) {
+                ghiLogDangNhap(username, 'SAI MAT KHAU');
+                hienThongBaoDangNhap('Sai tên đăng nhập hoặc mật khẩu. Sếp kiểm tra lại nhé.');
+                return;
+            }
+
+            currentUser = {
+                username: user.username,
+                ho_ten: user.ho_ten || user.username,
+                pass_hash: user.pass_hash
+            };
+            _lastSessionVerifiedAt = Date.now();
+            ghiLogDangNhap(currentUser.username + ' - ' + currentUser.ho_ten, 'THANH CONG');
+
+            sessionStorage.removeItem(LOGIN_STORAGE_KEY);
+            localStorage.removeItem(LOGIN_STORAGE_KEY);
+            if (remember) {
+                localStorage.setItem(LOGIN_STORAGE_KEY, JSON.stringify(currentUser));
+            } else {
+                sessionStorage.setItem(LOGIN_STORAGE_KEY, JSON.stringify(currentUser));
+            }
+
+            xoaThongBaoDangNhap();
+            hienThiWebSauDangNhap();
+        } catch (err) {
+            console.error(err);
+            ghiLogDangNhap(username, 'LOI DOC USERS.JSON');
+            hienThongBaoDangNhap('Chưa đọc được users.json. Sếp kiểm tra file users.json đã được đưa lên web chưa.');
+        } finally {
+            btn.disabled = false;
+            btn.textContent = 'Đăng nhập';
+        }
+    };
+
+    // Ghi đè khởi động đăng nhập: luôn đối chiếu users.json trước khi mở giao diện
+    window.khoiDongDangNhap = async function() {
+        const saved = docPhienDangLuu();
+        if (!saved) {
+            currentUser = null;
+            return;
+        }
+
+        if (!saved.data.username || !saved.data.pass_hash) {
+            buocDangXuatPhienKhongHopLe('Tài khoản đăng nhập đã được cập nhật. Vui lòng đăng nhập lại bằng tài khoản mới.');
+            return;
+        }
+
+        hienThongBaoDangNhap('Đang xác thực lại phiên đăng nhập...', 'ok');
+        const ketQua = await xacThucPhienVoiUsersJson(saved.data);
+        if (!ketQua.valid) {
+            buocDangXuatPhienKhongHopLe(ketQua.reason);
+            return;
+        }
+
+        const userHopLe = ketQua.user || saved.data;
+        currentUser = {
+            username: userHopLe.username,
+            ho_ten: userHopLe.ho_ten || userHopLe.username,
+            pass_hash: userHopLe.pass_hash
+        };
+        try {
+            saved.ref.setItem(LOGIN_STORAGE_KEY, JSON.stringify(currentUser));
+        } catch (_) {}
+
+        xoaThongBaoDangNhap();
+        hienThiWebSauDangNhap();
+    };
+
+    // Bọc hàm tải dữ liệu: luôn xác thực lại phiên trước khi nạp dữ liệu mới
+    const _gocTaiDuLieuDuNo = window.taiDuLieuDuNo;
+    if (typeof _gocTaiDuLieuDuNo === 'function') {
+        window.taiDuLieuDuNo = async function(...args) {
+            if (currentUser) {
+                const hopLe = await kiemTraPhienHienTai(false);
+                if (!hopLe) return;
+            }
+            return _gocTaiDuLieuDuNo.apply(this, args);
+        };
+    }
+
+    // Tự động kiểm tra lại phiên khi quay lại tab / focus cửa sổ
+    document.addEventListener('visibilitychange', () => {
+        if (!document.hidden && currentUser) {
+            kiemTraPhienHienTai(false);
+        }
+    });
+    window.addEventListener('focus', () => {
+        if (currentUser) {
+            kiemTraPhienHienTai(false);
+        }
+    });
+
+    // Đồng bộ đăng xuất giữa nhiều tab cùng mở trên một trình duyệt
+    window.addEventListener('storage', (evt) => {
+        if (evt.key === LOGIN_STORAGE_KEY && !evt.newValue && currentUser) {
+            buocDangXuatPhienKhongHopLe('Phiên đăng nhập đã được đăng xuất ở tab khác.');
+        }
+    });
+
+    // Kiểm tra nền định kỳ mỗi 2 phút nếu tab đang mở
+    setInterval(() => {
+        if (currentUser && !document.hidden) {
+            kiemTraPhienHienTai(true);
+        }
+    }, SESSION_CHECK_INTERVAL_MS);
+})();
 
 // Khởi chạy ngay khi mở web
 khoiTaoCacheTick();
